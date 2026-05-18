@@ -1,0 +1,116 @@
+@import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@400;500;600;700;800;900&family=Rajdhani:wght@300;400;500;600;700&display=swap');
+
+@import "tailwindcss";
+
+@theme {
+  --font-family-display: 'Orbitron', sans-serif;
+  --font-family-body: 'Rajdhani', sans-serif;
+  --font-family-sans: 'Rajdhani', sans-serif;
+
+  --color-background: hsl(250 25% 8%);
+  --color-foreground: hsl(0 0% 97%);
+  --color-card: hsl(255 20% 14%);
+  --color-card-foreground: hsl(0 0% 97%);
+  --color-popover: hsl(255 20% 14%);
+  --color-popover-foreground: hsl(0 0% 97%);
+  --color-primary: hsl(270 100% 72%);
+  --color-primary-foreground: hsl(0 0% 100%);
+  --color-secondary: hsl(255 15% 18%);
+  --color-secondary-foreground: hsl(0 0% 97%);
+  --color-muted: hsl(255 10% 17%);
+  --color-muted-foreground: hsl(250 10% 65%);
+  --color-accent: hsl(200 100% 62%);
+  --color-accent-foreground: hsl(250 25% 5%);
+  --color-destructive: hsl(0 80% 60%);
+  --color-destructive-foreground: hsl(0 0% 97%);
+  --color-border: hsl(260 15% 24%);
+  --color-input: hsl(255 15% 17%);
+  --color-ring: hsl(270 100% 72%);
+  --radius: 1rem;
+}
+
+@layer base {
+  * { border-color: hsl(260 15% 24%); box-sizing: border-box; }
+  html, body {
+    background-color: hsl(250 25% 8%);
+    color: hsl(0 0% 97%);
+    font-family: 'Rajdhani', sans-serif;
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+  }
+  h1, h2, h3, h4, h5, h6 { font-family: 'Orbitron', sans-serif; }
+  #root {
+    height: 100%;
+  }
+}
+
+@layer utilities {
+  .font-display { font-family: 'Orbitron', sans-serif; }
+  .font-body { font-family: 'Rajdhani', sans-serif; }
+
+  .no-scrollbar { scrollbar-width: none; -ms-overflow-style: none; }
+  .no-scrollbar::-webkit-scrollbar { display: none; }
+
+  .neon-text {
+    text-shadow: 0 0 12px hsl(270 100% 72% / 0.9), 0 0 35px hsl(270 100% 72% / 0.5);
+  }
+  .cyan-neon-text {
+    text-shadow: 0 0 12px hsl(200 100% 62% / 0.9), 0 0 35px hsl(200 100% 62% / 0.5);
+  }
+  .neon-border {
+    box-shadow: 0 0 12px hsl(270 100% 72% / 0.6), 0 0 35px hsl(270 100% 72% / 0.25);
+  }
+  .neon-border-strong {
+    box-shadow: 0 0 12px hsl(270 100% 72% / 0.9), 0 0 45px hsl(270 100% 72% / 0.5), 0 0 90px hsl(270 100% 72% / 0.15);
+  }
+  .cyan-neon-border {
+    box-shadow: 0 0 12px hsl(200 100% 62% / 0.6), 0 0 35px hsl(200 100% 62% / 0.25);
+  }
+
+  .glass {
+    background: hsl(255 20% 14% / 0.85);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+  }
+  .glass-card {
+    background: hsl(255 20% 14% / 0.7);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    border: 1px solid hsl(260 15% 26%);
+    border-radius: 1rem;
+  }
+
+  .app-screen {
+    display: flex;
+    flex-direction: column;
+    height: 100dvh;
+    max-width: 430px;
+    margin: 0 auto;
+    background: hsl(250 25% 8%);
+    position: relative;
+    overflow: hidden;
+  }
+
+  .screen-content {
+    flex: 1;
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding-bottom: 6.5rem;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+    will-change: scroll-position;
+  }
+  .screen-content::-webkit-scrollbar { display: none; }
+
+  .live-pulse {
+    animation: pulse 1.5s ease-in-out infinite;
+  }
+
+  @keyframes pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.4; }
+  }
+}

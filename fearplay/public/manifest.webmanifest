@@ -1,0 +1,17 @@
+{
+  "name": "Fear Play — Free Fire Tournaments",
+  "short_name": "Fear Play",
+  "description": "Real-money Free Fire tournaments. Join, play, win.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#14101f",
+  "theme_color": "#7d2bff",
+  "categories": ["games", "entertainment", "sports"],
+  "lang": "en-IN",
+  "icons": [
+    { "src": "/fearplay-icon.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" },
+    { "src": "/fearplay-icon.svg", "sizes": "any",     "type": "image/svg+xml" }
+  ]
+}

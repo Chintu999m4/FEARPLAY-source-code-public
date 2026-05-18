@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="192" height="192" viewBox="0 0 192 192">
+  <rect width="192" height="192" rx="40" fill="#0d0a1f"/>
+  <polygon points="96,30 130,80 96,70 62,80" fill="#9b59ff"/>
+  <polygon points="96,70 130,80 96,120 62,80" fill="#7b39df"/>
+  <polygon points="96,120 62,80 30,110 60,160 96,170 132,160 162,110 130,80" fill="#5b19bf" opacity="0.8"/>
+  <polygon points="96,30 130,80 96,70" fill="#bf79ff" opacity="0.9"/>
+  <text x="96" y="155" text-anchor="middle" font-family="monospace" font-size="14" font-weight="bold" fill="#9b59ff" letter-spacing="4">FEAR</text>
+</svg>
