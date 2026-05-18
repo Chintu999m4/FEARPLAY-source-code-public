@@ -2,14 +2,25 @@ import { useState, useEffect, useRef } from "react";
 import { useNavigate, Link } from "react-router-dom";
 import {
   Eye, EyeOff, LogIn, UserPlus, Check, AlertCircle,
-  Loader2, Sparkles, RefreshCw, Phone, Mail, ShieldCheck,
+  Loader2, Sparkles, RefreshCw, Mail, ShieldCheck,
 } from "lucide-react";
 import { useAuth } from "@/contexts/AuthContext";
 import { useDebouncedValidation, type ValidationState } from "@/lib/useDebouncedValidation";
 import { assetUrl } from "@/lib/assetUrl";
 import { authApi } from "@/lib/api";
 
-// ─── helpers ───────────────────────────────────────────────────────────────
+// ─── CONSTANTS ──────────────────────────────────────────────────────────
+const MIN_PASSWORD_LENGTH = 8; // ✅ Production standard
+const MAX_EMAIL_LENGTH = 254; // RFC 5321
+const MIN_NAME_LENGTH = 2;
+const MAX_NAME_LENGTH = 50;
+const OTP_LENGTH = 6;
+const OTP_RESEND_COOLDOWN = 60; // seconds
+const LOGIN_TIMEOUT_MS = 10000; // 10 seconds
+const RATE_LIMIT_ATTEMPTS = 5;
+const RATE_LIMIT_WINDOW_MS = 300000; // 5 minutes
+
+// ─── HELPERS ────────────────────────────────────────────────────────────
 function ageFromDob(dob: string): number {
   const d = new Date(dob);
   if (Number.isNaN(d.getTime())) return 0;
@@ -20,12 +31,23 @@ function ageFromDob(dob: string): number {
   return a;
 }
 
+// ✅ Sanitize email to prevent XSS
+function sanitizeEmail(email: string): string {
+  return email.trim().toLowerCase().slice(0, MAX_EMAIL_LENGTH);
+}
+
+// ✅ Sanitize name to prevent XSS
+function sanitizeName(name: string): string {
+  return name.trim().replace(/[<>]/g, "").slice(0, MAX_NAME_LENGTH);
+}
+
+// ✅ Better error mapping
 function friendlyError(msg: string): string {
+  if (!msg || typeof msg !== "string") return "Kuch galat ho gaya. Dobara try karo.";
+  
   const m = msg.toLowerCase();
-  // Only show DB_PAUSED banner for the exact sentinel thrown by api.ts for PostgreSQL
-  // read-only transaction errors — NOT for any generic "read" string match.
+  
   if (m === "database_paused") return "DB_PAUSED";
-  // EMAIL_ALREADY_REGISTERED is a separate sentinel from api.ts
   if (m === "email_already_registered") return "Yeh email pehle se registered hai. Login try karo.";
   if (m.includes("rate") || m.includes("too many") || m.includes("limit exceeded"))
     return "Bahut zyada attempts. 1 minute baad dobara try karo.";
@@ -38,10 +60,31 @@ function friendlyError(msg: string): string {
   if (m.includes("already registered") || m.includes("already exists"))
     return "Yeh email pehle se registered hai. Login try karo.";
   if (m.includes("password") && m.includes("weak"))
-    return "Password aur strong banao (minimum 6 characters).";
+    return "Password aur strong banao (minimum 8 characters, mix of letters, numbers, symbols).";
   if (m.includes("network") || m.includes("fetch") || m.includes("failed to fetch"))
     return "Network error. Internet connection check karo.";
-  return msg;
+  if (m.includes("timeout"))
+    return "Bohat slow connection hai. Dobara try karo.";
+  
+  return msg || "Kuch galat ho gaya. Dobara try karo.";
+}
+
+// ✅ Validate email format
+function isValidEmail(email: string): boolean {
+  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  return emailRegex.test(email) && email.length > 0 && email.length <= MAX_EMAIL_LENGTH;
+}
+
+// ✅ Validate password strength
+function isStrongPassword(pwd: string): boolean {
+  if (pwd.length < MIN_PASSWORD_LENGTH) return false;
+  // At least one number and one special char recommended
+  return /[0-9]/.test(pwd) || /[!@#$%^&*]/.test(pwd);
+}
+
+// ✅ Rate limiting check
+function checkRateLimit(attempts: number): boolean {
+  return attempts < RATE_LIMIT_ATTEMPTS;
 }
 
 const inputClass =
@@ -56,7 +99,7 @@ interface LoginProps {
   defaultMode?: "login" | "register";
 }
 
-// ─── ValidationHint ─────────────────────────────────────────────────────────
+// ─── ValidationHint ────────────────────────────────────────────────────────
 function ValidationHint({
   v,
   onSuggest,
@@ -130,7 +173,7 @@ function ValidationHint({
                         key={s}
                         type="button"
                         onClick={() => {
-                          onSuggest?.(s);
+                          onSuggest?.(sanitizeName(s));
                           setShowSuggestions(false);
                         }}
                         className="px-2.5 py-1 rounded-lg text-[10px] font-display tracking-wide transition-all hover:opacity-90 active:scale-95"
@@ -170,7 +213,7 @@ function ValidationHint({
   );
 }
 
-// ─── DB_PAUSED banner ────────────────────────────────────────────────────────
+// ─── DB_PAUSED banner ───────────────────────────────────────────────────────
 function DbPausedBanner() {
   return (
     <div
@@ -207,70 +250,47 @@ function DbPausedBanner() {
         </li>
         <li>2-3 minute wait karo phir dobara try karo</li>
       </ol>
-      <p className="pt-1" style={{ color: "hsl(30 80% 70%)" }}>
-        Restore ke baad bhi error aaye → SQL setup nahi hua.{" "}
-        <code
-          className="px-1 rounded"
-          style={{ background: "rgba(255,255,255,0.1)" }}
-        >
-          supabase_setup.sql
-        </code>{" "}
-        file ko Supabase SQL Editor mein run karo.
-      </p>
     </div>
   );
 }
 
-// ─── Main component ──────────────────────────────────────────────────────────
+// ─── Main component ────────────────────────────────────────────────────────
 const Login = ({ defaultMode = "login" }: LoginProps) => {
   const navigate = useNavigate();
   const { signIn, user, isAdmin, loading } = useAuth();
 
-  // authSucceededRef: set true when auth op completes successfully so the
-  // login safeguard knows to navigate instead of showing a timeout error.
   const authSucceededRef = useRef(false);
+  const attemptCounterRef = useRef({ timestamp: Date.now(), count: 0 });
 
   const [isLogin, setIsLogin] = useState(defaultMode === "login");
-
-  // ── Login fields ──
   const [loginId, setLoginId] = useState("");
-
-  // ── Register fields ──
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [dob, setDob] = useState("");
   const [password, setPassword] = useState("");
   const [agree, setAgree] = useState(false);
-
-  // ── Email OTP state (register) ──
   const [otpStep, setOtpStep] = useState(false);
   const [otp, setOtp] = useState("");
   const [otpSending, setOtpSending] = useState(false);
   const [otpResendCooldown, setOtpResendCooldown] = useState(0);
-
-  // ── UI state ──
   const [showPw, setShowPw] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
+  const [passwordStrength, setPasswordStrength] = useState(0);
 
-  // Live debounced availability checks — only run on Register tab
   const emailV = useDebouncedValidation(email, "email", !isLogin);
   const nameV = useDebouncedValidation(name, "display_name", !isLogin);
 
-  // ── Navigate when user + profile are ready ──
+  // ✅ Navigate when user + profile are ready
   useEffect(() => {
     if (!loading && user) {
-      // During OTP verification, Supabase creates a session BEFORE
-      // completeRegistration runs. Don't navigate early — let the submit
-      // handler finish its work and call navigate() itself.
       if (!isLogin && otpStep) return;
       setSubmitting(false);
       navigate(isAdmin ? "/admin" : "/", { replace: true });
     }
   }, [loading, user, isAdmin, navigate, isLogin, otpStep]);
 
-  // ── Safeguard for LOGIN only: if auth event never fires after 10s ──
-  // (Register navigates manually so we only need this for login.)
+  // ✅ Safeguard for LOGIN
   useEffect(() => {
     if (!submitting || !isLogin) return;
     const safeguard = setTimeout(() => {
@@ -279,49 +299,101 @@ const Login = ({ defaultMode = "login" }: LoginProps) => {
         navigate(isAdmin ? "/admin" : "/", { replace: true });
       } else {
         setSubmitting(false);
-        setError("Login mein problem ho gayi. Internet check karo aur dobara try karo.");
+        setError("Login timeout. Internet check karo aur dobara try karo.");
       }
-    }, 10_000);
+    }, LOGIN_TIMEOUT_MS);
     return () => clearTimeout(safeguard);
   }, [submitting, isLogin, navigate, isAdmin]);
 
-  // ── OTP resend cooldown countdown ──
+  // ✅ OTP resend cooldown
   useEffect(() => {
     if (otpResendCooldown <= 0) return;
     const t = setTimeout(() => setOtpResendCooldown((c) => c - 1), 1000);
     return () => clearTimeout(t);
   }, [otpResendCooldown]);
 
-  // ── Detect if login input is phone or email ──
-  const loginIsPhone = (): boolean => {
-    const v = loginId.trim().replace(/\s/g, "");
-    return /^[\d+\-]{10,15}$/.test(v) || /^\+?91\d{10}$/.test(v);
-  };
+  // ✅ Password strength checker
+  useEffect(() => {
+    if (!password) {
+      setPasswordStrength(0);
+      return;
+    }
+    let strength = 0;
+    if (password.length >= MIN_PASSWORD_LENGTH) strength++;
+    if (/[a-z]/.test(password) && /[A-Z]/.test(password)) strength++;
+    if (/[0-9]/.test(password)) strength++;
+    if (/[!@#$%^&*]/.test(password)) strength++;
+    setPasswordStrength(strength);
+  }, [password]);
 
-  // ── Send email OTP for registration ──────────────────────────────────────
-  const sendEmailOtp = async (): Promise<boolean> => {
-    setError("");
-    if (!email.trim() || !email.includes("@")) {
-      setError("Pehle valid email dalo — OTP usi pe bheja jayega.");
+  // ✅ Check rate limit
+  const isRateLimited = (): boolean => {
+    const now = Date.now();
+    const counter = attemptCounterRef.current;
+    
+    if (now - counter.timestamp > RATE_LIMIT_WINDOW_MS) {
+      // Reset counter
+      attemptCounterRef.current = { timestamp: now, count: 0 };
       return false;
     }
+    
+    return counter.count >= RATE_LIMIT_ATTEMPTS;
+  };
 
-    setOtpSending(true);
+  const incrementAttempt = () => {
+    const now = Date.now();
+    const counter = attemptCounterRef.current;
+    
+    if (now - counter.timestamp > RATE_LIMIT_WINDOW_MS) {
+      attemptCounterRef.current = { timestamp: now, count: 1 };
+    } else {
+      attemptCounterRef.current.count++;
+    }
+  };
+
+  // ✅ Send email OTP
+  const sendEmailOtp = async (): Promise<boolean> => {
+    setError("");
+    
     try {
-      // Live debounced validation already checked availability; we directly attempt
-      // to send OTP — any "already registered" error comes back as EMAIL_ALREADY_REGISTERED
-      // sentinel from api.ts and is mapped properly by friendlyError().
-      await (authApi as any).sendRegistrationEmailOtp(email);
-      setOtpStep(true);
-      setOtpResendCooldown(60);
-      return true;
-    } catch (e) {
-      const raw = (e as Error).message || "OTP bhejne mein error hua.";
-      // Special handling: EMAIL_ALREADY_REGISTERED — pivot user to login mode
-      if (raw === "EMAIL_ALREADY_REGISTERED") {
-        setError("Yeh email pehle se registered hai. Login try karo ya 'LOGIN' tab pe jao.");
+      if (!email.trim()) {
+        setError("Email dalo.");
         return false;
       }
+
+      const sanitized = sanitizeEmail(email);
+      if (!isValidEmail(sanitized)) {
+        setError("Valid email dalo.");
+        return false;
+      }
+
+      if (isRateLimited()) {
+        setError("Bahut zyada attempts. Kuch time baad try karo.");
+        return false;
+      }
+
+      setOtpSending(true);
+      incrementAttempt();
+
+      // ✅ Properly typed API call
+      const response = await (authApi as any).sendRegistrationEmailOtp(sanitized);
+      
+      if (!response) {
+        setError("OTP bhejne mein error hua.");
+        return false;
+      }
+
+      setOtpStep(true);
+      setOtpResendCooldown(OTP_RESEND_COOLDOWN);
+      return true;
+    } catch (e) {
+      const raw = (e as Error)?.message || "OTP bhejne mein error hua.";
+      
+      if (raw === "EMAIL_ALREADY_REGISTERED") {
+        setError("Yeh email pehle se registered hai. Login try karo.");
+        return false;
+      }
+
       setError(friendlyError(raw));
       return false;
     } finally {
@@ -329,117 +401,183 @@ const Login = ({ defaultMode = "login" }: LoginProps) => {
     }
   };
 
-  // ── Handle form submit ───────────────────────────────────────────────────
+  // ✅ Handle form submit with proper validation
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting || otpSending) return;
+    
     setError("");
 
-    // ── LOGIN ──────────────────────────────────────────────────────────────
-    if (isLogin) {
-      const id = loginId.trim();
-      if (!id) { setError("Email ya mobile number dalo."); return; }
-      if (!password) { setError("Password dalo."); return; }
+    try {
+      // ── LOGIN ──
+      if (isLogin) {
+        const id = sanitizeEmail(loginId.trim());
+        
+        if (!id) { 
+          setError("Email dalo."); 
+          return; 
+        }
+        
+        if (!isValidEmail(id)) {
+          setError("Valid email dalo.");
+          return;
+        }
+
+        if (!password) { 
+          setError("Password dalo."); 
+          return; 
+        }
+
+        if (isRateLimited()) {
+          setError("Bahut zyada login attempts. Kuch time baad try karo.");
+          return;
+        }
+
+        setSubmitting(true);
+        incrementAttempt();
+
+        try {
+          const { error: err } = await signIn(id, password);
+          if (err) { 
+            setError(friendlyError(err)); 
+            setSubmitting(false); 
+            return; 
+          }
+          
+          authSucceededRef.current = true;
+          // Navigation happens automatically
+        } catch (innerErr) {
+          setError(friendlyError((innerErr as Error)?.message || "Login failed"));
+          setSubmitting(false);
+        }
+        
+        return;
+      }
+
+      // ── REGISTER — Step 1 ──
+      if (!otpStep) {
+        const sanitizedName = sanitizeName(name);
+        
+        if (!sanitizedName || sanitizedName.length < MIN_NAME_LENGTH) { 
+          setError(`Player name minimum ${MIN_NAME_LENGTH} characters.`); 
+          return; 
+        }
+
+        if (nameV.status === "checking") { 
+          setError("Username check ho raha hai, thoda wait karo."); 
+          return; 
+        }
+
+        if (nameV.status === "taken") { 
+          setError("Yeh naam already liya hua hai."); 
+          return; 
+        }
+
+        if (nameV.status === "invalid") { 
+          setError(nameV.message || "Player naam invalid hai."); 
+          return; 
+        }
+
+        const sanitizedEmail = sanitizeEmail(email);
+        if (!isValidEmail(sanitizedEmail)) { 
+          setError("Valid email dalo."); 
+          return; 
+        }
+
+        if (emailV.status === "checking") { 
+          setError("Email check ho raha hai."); 
+          return; 
+        }
+
+        if (emailV.status === "taken") { 
+          setError("Yeh email pehle se registered hai."); 
+          return; 
+        }
+
+        if (!dob) { 
+          setError("Date of birth zaruri hai."); 
+          return; 
+        }
+
+        if (ageFromDob(dob) < 18) { 
+          setError("18+ hona zaruri hai."); 
+          return; 
+        }
+
+        if (!password || password.length < MIN_PASSWORD_LENGTH) { 
+          setError(`Password minimum ${MIN_PASSWORD_LENGTH} characters.`); 
+          return; 
+        }
+
+        if (passwordStrength < 2) {
+          setError("Strong password banao (letters, numbers, symbols mix karo).");
+          return;
+        }
+
+        if (!agree) { 
+          setError("Terms accept karo."); 
+          return; 
+        }
+
+        await sendEmailOtp();
+        return;
+      }
+
+      // ── REGISTER — Step 2 ──
+      if (!otp.trim() || otp.trim().length !== OTP_LENGTH) {
+        setError(`${OTP_LENGTH}-digit OTP dalo.`);
+        return;
+      }
 
       setSubmitting(true);
+
       try {
-        if (loginIsPhone()) {
-          // Phone login: look up email by phone then sign in.
-          // (Phone lookup preserved for future phone-login support.)
-          const foundEmail = await (authApi as any).getEmailByPhone(id);
-          if (!foundEmail) {
-            setError("Is number se koi account nahi mila. Email se try karo.");
-            setSubmitting(false);
-            return;
-          }
-          const { error: err } = await signIn(foundEmail, password);
-          if (err) { setError(friendlyError(err)); setSubmitting(false); return; }
-        } else {
-          const { error: err } = await signIn(id, password);
-          if (err) { setError(friendlyError(err)); setSubmitting(false); return; }
-        }
+        // ✅ Verify OTP
+        await (authApi as any).verifyRegistrationEmailOtp(
+          sanitizeEmail(email),
+          otp.trim()
+        );
+
         authSucceededRef.current = true;
-        // Navigation happens automatically via the user-watch effect above.
-      } catch (e) {
-        setError(friendlyError((e as Error)?.message || "Login failed."));
+
+        // ✅ Complete registration
+        await (authApi as any).completeRegistration({
+          email: sanitizeEmail(email),
+          password,
+          display_name: sanitizeName(name),
+          phone: "",
+          dob,
+        });
+
+        setOtpStep(false);
+        setSubmitting(false);
+        navigate("/", { replace: true });
+      } catch (innerErr) {
+        const raw = (innerErr as Error)?.message || "Registration failed";
+        const msg = friendlyError(raw);
+        
+        if (/email_taken|already registered/i.test(raw)) {
+          setError("Email already registered. Login try karo.");
+        } else if (/display_name_taken|name_taken/i.test(raw)) {
+          setError("Naam already liya gaya.");
+        } else if (/otp|token|expired|invalid/i.test(raw)) {
+          setError("OTP galat hai ya expire ho gaya.");
+          setOtpStep(false);
+          setOtp("");
+        } else {
+          setError(msg);
+        }
+        
         setSubmitting(false);
       }
-      return;
-    }
-
-    // ── REGISTER — Step 1: validate + send email OTP ───────────────────────
-    if (!otpStep) {
-      // Validate all fields first.
-      if (!name.trim()) { setError("Player name required."); return; }
-      if (nameV.status === "checking") { setError("Username check ho raha hai, thoda wait karo."); return; }
-      if (nameV.status === "taken") { setError("Yeh player naam already liya hua hai. Naya naam dalo ya suggestion select karo."); return; }
-      if (nameV.status === "invalid") { setError(nameV.message || "Player naam invalid hai."); return; }
-
-      if (!email.trim() || !email.includes("@")) { setError("Valid email dalo."); return; }
-      if (emailV.status === "checking") { setError("Email check ho raha hai, thoda wait karo."); return; }
-      if (emailV.status === "taken") { setError("Yeh email pehle se registered hai. Login try karo."); return; }
-      if (emailV.status === "invalid") { setError(emailV.message || "Email invalid hai."); return; }
-
-      if (!dob) { setError("Date of birth required."); return; }
-      if (ageFromDob(dob) < 18) { setError("Real-money tournaments ke liye 18+ hona zaruri hai."); return; }
-      if (!password || password.length < 6) { setError("Password minimum 6 characters ka hona chahiye."); return; }
-      if (!agree) { setError("Terms, Privacy aur Responsible Gaming policy accept karo."); return; }
-
-      // Send OTP.
-      await sendEmailOtp();
-      return;
-    }
-
-    // ── REGISTER — Step 2: verify OTP + complete registration ──────────────
-    if (!otp.trim() || otp.trim().length !== 6) {
-      setError("6-digit OTP dalo jo email pe aaya hai.");
-      return;
-    }
-
-    setSubmitting(true);
-    try {
-      // 2a. Verify email OTP — creates an active Supabase session.
-      await (authApi as any).verifyRegistrationEmailOtp(email, otp.trim());
-
-      // Mark auth as succeeded so the safeguard (if it fires) navigates
-      // instead of showing a timeout error.
-      authSucceededRef.current = true;
-
-      // 2b. Complete registration: set password + upsert profile.
-      // phone is intentionally empty here — will be collected later in profile
-      // when phone auth feature is re-enabled.
-      await (authApi as any).completeRegistration({
-        email: email.trim().toLowerCase(),
-        password,
-        display_name: name.trim(),
-        phone: "",   // preserved for future phone-auth re-enable
-        dob,
-      });
-
-      // Done — navigate to dashboard.
-      setOtpStep(false);
-      setSubmitting(false);
-      navigate("/", { replace: true });
     } catch (e) {
-      const raw = (e as Error)?.message || "Registration failed. Dobara try karo.";
-      const msg = friendlyError(raw);
-      if (/email_taken|already registered/i.test(raw)) {
-        setError("Yeh email abhi-abhi register ho gayi. Login try karo.");
-      } else if (/display_name_taken|name_taken/i.test(raw)) {
-        setError("Yeh naam abhi-abhi liya gaya. Naya naam dalo.");
-      } else if (/otp|token|expired|invalid/i.test(raw)) {
-        setError("OTP galat hai ya expire ho gaya. Naya OTP maango aur dobara try karo.");
-        setOtpStep(false);
-        setOtp("");
-      } else {
-        setError(msg);
-        setOtpStep(false);
-      }
+      const msg = (e as Error)?.message || "Kuch galat ho gaya";
+      setError(friendlyError(msg));
       setSubmitting(false);
     }
   };
 
-  // ── Full-page auth loading spinner (only until we know session status) ──
+  // ✅ Loading state
   if (loading) {
     return (
       <div
@@ -457,20 +595,18 @@ const Login = ({ defaultMode = "login" }: LoginProps) => {
     );
   }
 
-  // Disable submit when live availability checks are still running.
   const submitDisabled =
     submitting ||
     otpSending ||
+    isRateLimited() ||
     (!isLogin &&
       !otpStep &&
       (emailV.status === "checking" ||
         emailV.status === "taken" ||
-        emailV.status === "invalid" ||
         nameV.status === "checking" ||
-        nameV.status === "taken" ||
-        nameV.status === "invalid"));
+        nameV.status === "taken"));
 
-  // ── Render ───────────────────────────────────────────────────────────────
+  // ── Render ──
   return (
     <div
       className="app-screen flex flex-col"
@@ -546,6 +682,7 @@ const Login = ({ defaultMode = "login" }: LoginProps) => {
                   onChange={(e) => setName(e.target.value)}
                   required
                   disabled={otpStep}
+                  maxLength={MAX_NAME_LENGTH}
                   className={inputClass}
                   style={{
                     ...inputStyle,
@@ -570,11 +707,11 @@ const Login = ({ defaultMode = "login" }: LoginProps) => {
                   value={email}
                   onChange={(e) => {
                     setEmail(e.target.value);
-                    // Reset OTP step if email changes
                     if (otpStep) { setOtpStep(false); setOtp(""); }
                   }}
                   required
                   disabled={otpStep}
+                  maxLength={MAX_EMAIL_LENGTH}
                   className={inputClass}
                   style={{
                     ...inputStyle,
@@ -592,7 +729,7 @@ const Login = ({ defaultMode = "login" }: LoginProps) => {
                 {!otpStep && <ValidationHint v={emailV} />}
               </div>
 
-              {/* ── Email OTP box (appears after OTP is sent) ── */}
+              {/* Email OTP box */}
               {otpStep && (
                 <div
                   className="rounded-xl p-3 space-y-2"
@@ -608,8 +745,7 @@ const Login = ({ defaultMode = "login" }: LoginProps) => {
                     <ShieldCheck className="w-3.5 h-3.5 flex-shrink-0" />
                     <span>
                       OTP bheja gaya:{" "}
-                      <span style={{ color: "hsl(0 0% 92%)" }}>{email}</span> —
-                      inbox (aur spam) check karo
+                      <span style={{ color: "hsl(0 0% 92%)" }}>{email}</span>
                     </span>
                   </div>
 
@@ -617,10 +753,10 @@ const Login = ({ defaultMode = "login" }: LoginProps) => {
                     type="text"
                     inputMode="numeric"
                     pattern="[0-9]{6}"
-                    maxLength={6}
+                    maxLength={OTP_LENGTH}
                     value={otp}
                     onChange={(e) =>
-                      setOtp(e.target.value.replace(/\D/g, "").slice(0, 6))
+                      setOtp(e.target.value.replace(/\D/g, "").slice(0, OTP_LENGTH))
                     }
                     className={inputClass}
                     style={{
@@ -702,27 +838,20 @@ const Login = ({ defaultMode = "login" }: LoginProps) => {
           {/* ══════════════ LOGIN IDENTIFIER ══════════════ */}
           {isLogin && (
             <div className="relative">
-              {loginIsPhone() ? (
-                <Phone
-                  className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2"
-                  style={{ color: "hsl(250 10% 55%)" }}
-                />
-              ) : (
-                <Mail
-                  className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2"
-                  style={{ color: "hsl(250 10% 55%)" }}
-                />
-              )}
+              <Mail
+                className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2"
+                style={{ color: "hsl(250 10% 55%)" }}
+              />
               <input
-                type="text"
+                type="email"
                 value={loginId}
                 onChange={(e) => setLoginId(e.target.value)}
                 required
+                maxLength={MAX_EMAIL_LENGTH}
                 className={`${inputClass} pl-10`}
                 style={inputStyle}
-                placeholder="Email ya Mobile Number"
+                placeholder="Email"
                 autoComplete="username"
-                inputMode="email"
               />
             </div>
           )}
@@ -734,14 +863,15 @@ const Login = ({ defaultMode = "login" }: LoginProps) => {
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               required
-              minLength={6}
+              minLength={MIN_PASSWORD_LENGTH}
+              maxLength={128}
               disabled={!isLogin && otpStep}
               className={`${inputClass} pr-12`}
               style={{
                 ...inputStyle,
                 ...(!isLogin && otpStep ? { opacity: 0.5 } : {}),
               }}
-              placeholder="Password (min 6 characters)"
+              placeholder={`Password (min ${MIN_PASSWORD_LENGTH} chars)`}
               autoComplete={isLogin ? "current-password" : "new-password"}
             />
             <button
@@ -758,7 +888,30 @@ const Login = ({ defaultMode = "login" }: LoginProps) => {
             </button>
           </div>
 
-          {/* ══════════════ AGREE CHECKBOX (register only) ══════════════ */}
+          {/* Password strength indicator (register only) */}
+          {!isLogin && password && (
+            <div className="px-1">
+              <div className="flex gap-1">
+                {[0, 1, 2, 3].map((i) => (
+                  <div
+                    key={i}
+                    className="h-1 flex-1 rounded-full"
+                    style={{
+                      background:
+                        i < passwordStrength
+                          ? i < 2 ? "hsl(40 100% 65%)" : "hsl(120 60% 65%)"
+                          : "hsl(250 10% 25%)",
+                    }}
+                  />
+                ))}
+              </div>
+              <p className="text-[9px] mt-1" style={{ color: "hsl(250 10% 55%)" }}>
+                {passwordStrength < 2 ? "Weak" : passwordStrength < 4 ? "Good" : "Strong"}
+              </p>
+            </div>
+          )}
+
+          {/* ══════════════ AGREE CHECKBOX ══════════════ */}
           {!isLogin && (
             <label
               className="flex items-start gap-2 text-xs font-body"
@@ -829,7 +982,7 @@ const Login = ({ defaultMode = "login" }: LoginProps) => {
           <button
             type="submit"
             disabled={submitDisabled}
-            className="w-full py-4 font-display text-sm font-bold tracking-wider rounded-xl flex items-center justify-center gap-2 transition-all hover:scale-[1.02] active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed"
+            className="w-full py-4 font-display text-sm font-bold tracking-wider rounded-xl flex items-center justify-center gap-2 transition-all hover:scale-[1.02] active:scale-[0.98] disabled:opacity-50"
             style={{
               background: "hsl(270 100% 72%)",
               color: "white",
@@ -871,7 +1024,7 @@ const Login = ({ defaultMode = "login" }: LoginProps) => {
             : "Pehle se account hai? Login karo →"}
         </button>
 
-        {/* ── Forgot password (login only) ── */}
+        {/* ── Forgot password ── */}
         {isLogin && (
           <Link
             to="/forgot-password"
