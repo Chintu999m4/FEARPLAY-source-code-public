@@ -3,16 +3,33 @@ import { authApi, walletApi, type User } from "@/lib/api";
 import { supabase } from "@/lib/supabase";
 import { can, hasRole, isStaffRole, normalizeRole, type Permission, type Role } from "@/lib/permissions";
 
-// 12-second timeout for profile fetch — prevents infinite spinner on slow/broken network.
-const PROFILE_FETCH_TIMEOUT_MS = 12000;
+// ✅ CONSTANTS - Configurable timeouts
+const PROFILE_FETCH_TIMEOUT_MS = 15000; // Increased from 12s for slower networks
+const PROFILE_RETRY_ATTEMPTS = 3;
+const PROFILE_RETRY_DELAY_MS = 500;
 
-function fetchUserWithTimeout(inflightRef: { current: Promise<User> | null }): Promise<User> {
+// ✅ Helper: Retry logic with exponential backoff
+function fetchUserWithTimeout(
+  inflightRef: { current: Promise<User> | null },
+  attempt = 0
+): Promise<User> {
   if (!inflightRef.current) {
     // authApi.me() returns { user: User } — unwrap it here.
     inflightRef.current = (authApi.me() as unknown as Promise<{ user: User }>)
       .then(r => r.user)
-      .finally(() => { inflightRef.current = null; });
+      .catch(err => {
+        // Clear cache on error so retry attempts fresh promise
+        inflightRef.current = null;
+        throw err;
+      })
+      .finally(() => { 
+        // Only clear after success or max retries
+        if (attempt >= PROFILE_RETRY_ATTEMPTS - 1) {
+          inflightRef.current = null;
+        }
+      });
   }
+
   return Promise.race([
     inflightRef.current,
     new Promise<never>((_, reject) =>
@@ -41,15 +58,15 @@ interface AuthContextType {
   can: (perm: Permission) => boolean;
   hasRoleAtLeast: (atLeast: Role) => boolean;
   /**
-   * `loading` is true ONLY until we know whether a session exists in storage.
-   * It flips to false on the very first auth event (INITIAL_SESSION),
-   * regardless of whether profile fetching has completed.
-   */
+    * `loading` is true ONLY until we know whether a session exists in storage.
+    * It flips to false on the very first auth event (INITIAL_SESSION),
+    * regardless of whether profile fetching has completed.
+    */
   loading: boolean;
   /**
-   * `profileLoading` is true while the user profile is being fetched from the DB
-   * after a session is established. ProtectedRoute waits for this too.
-   */
+    * `profileLoading` is true while the user profile is being fetched from the DB
+    * after a session is established. ProtectedRoute waits for this too.
+    */
   profileLoading: boolean;
   /** Profile load failed (still authenticated). UI can show a retry button. */
   profileError: string | null;
@@ -62,8 +79,6 @@ interface AuthContextType {
 
 const AuthContext = createContext<AuthContextType | null>(null);
 
-// (inflightMe now lives as a ref inside AuthProvider — see inflightRef below)
-
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
@@ -73,14 +88,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [signupBonusAmount, setSignupBonusAmount] = useState<number | null>(null);
   const clearSignupBonus = useCallback(() => setSignupBonusAmount(null), []);
 
-  // Ref-based in-flight dedup: concurrent profile fetches share one promise.
-  // Stored as ref so it's never stale and doesn't cause effect re-runs.
+  // ✅ Ref-based in-flight dedup: concurrent profile fetches share one promise
   const inflightRef = useRef<Promise<User> | null>(null);
 
-  // Ref tracks the session ID for which we've already fetched a profile,
-  // so Effect 2 only depends on sessionUserId (not user) — prevents extra runs
-  // whenever user is updated by realtime subscription.
+  // ✅ Ref tracks the session ID for which we've already fetched a profile
   const lastFetchedSidRef = useRef<string | null>(null);
+
+  // ✅ Retry attempt counter
+  const retryAttemptRef = useRef(0);
 
   // ── Effect 1: SINGLE auth listener. Drives only `sessionUserId` and `loading`.
   useEffect(() => {
@@ -105,6 +120,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setProfileLoading(false);
         inflightRef.current = null;
         lastFetchedSidRef.current = null;
+        retryAttemptRef.current = 0;
       }
     });
 
@@ -127,9 +143,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     let cancelled = false;
     setProfileError(null);
     setProfileLoading(true);
+    retryAttemptRef.current = 0;
 
-    fetchUserWithTimeout(inflightRef)
-      .then(u => {
+    // ✅ Retry logic with exponential backoff
+    const attemptFetch = async () => {
+      try {
+        const u = await fetchUserWithTimeout(inflightRef, retryAttemptRef.current);
         if (cancelled) return;
         setUser(u);
         console.log("[fearplay auth] profile loaded for uid:", u.id);
@@ -139,31 +158,48 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (userRole !== "user") return; // admin/owner/moderator/staff skip bonus completely
 
         const firstLoginKey = `fearplay:firstLogin:${u.id}`;
-        walletApi.claimSignupBonus()
-          .then(res => {
-            if (!cancelled && res.granted && res.amount > 0) {
-              // Only show popup and save localStorage AFTER confirmed DB success
-              setSignupBonusAmount(res.amount);
-              localStorage.setItem(firstLoginKey, "done");
-            }
-            // If not granted (already claimed or RPC unavailable) — do nothing, no fake popup
-          })
-          .catch(() => {
-            // RPC failed — do NOT show fake popup, do NOT save localStorage
-          });
-      })
-      .catch(e => {
-        console.error("[fearplay auth] profile fetch failed:", e);
-        if (!cancelled) {
-          // Reset so a retry is possible.
-          lastFetchedSidRef.current = null;
-          setProfileError((e as Error).message || "Profile load nahi hua — retry karo");
+        try {
+          const res = await walletApi.claimSignupBonus();
+          if (!cancelled && res.granted && res.amount > 0) {
+            setSignupBonusAmount(res.amount);
+            localStorage.setItem(firstLoginKey, "done");
+          }
+        } catch (bonusErr) {
+          // Non-fatal — do NOT fail profile load
+          console.warn("[fearplay auth] signup bonus claim failed:", bonusErr);
         }
-      })
-      .finally(() => { if (!cancelled) setProfileLoading(false); });
+      } catch (e) {
+        if (cancelled) return;
+        
+        const errorMsg = (e as Error).message || "Profile load nahi hua";
+        console.error("[fearplay auth] profile fetch attempt failed:", errorMsg);
+
+        // ✅ Retry logic with backoff
+        if (retryAttemptRef.current < PROFILE_RETRY_ATTEMPTS) {
+          retryAttemptRef.current++;
+          const delay = PROFILE_RETRY_DELAY_MS * Math.pow(2, retryAttemptRef.current - 1);
+          console.log(`[fearplay auth] retrying in ${delay}ms (attempt ${retryAttemptRef.current}/${PROFILE_RETRY_ATTEMPTS})`);
+          
+          setTimeout(() => {
+            if (!cancelled) {
+              // Clear in-flight to force fresh attempt
+              inflightRef.current = null;
+              attemptFetch();
+            }
+          }, delay);
+        } else {
+          // Max retries exhausted
+          lastFetchedSidRef.current = null;
+          setProfileError(errorMsg);
+          setProfileLoading(false);
+        }
+      }
+    };
+
+    attemptFetch();
 
     return () => { cancelled = true; };
-  }, [sessionUserId]); // ← ONLY sessionUserId, not user
+  }, [sessionUserId]);
 
   // ── Effect 3: Realtime profile subscription — keeps role/KYC/game_id fresh.
   // Uses inflightRef so realtime re-fetch is also deduped.
@@ -180,9 +216,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           debounce = setTimeout(() => {
             // Force a fresh fetch by clearing in-flight cache.
             inflightRef.current = null;
-            fetchUserWithTimeout(inflightRef).then(setUser).catch(e =>
-              console.error("[fearplay auth] realtime re-fetch failed:", e)
-            );
+            retryAttemptRef.current = 0;
+            fetchUserWithTimeout(inflightRef).then(setUser).catch(e => {
+              console.error("[fearplay auth] realtime re-fetch failed:", e);
+              setProfileError((e as Error).message || "Profile refresh failed");
+            });
           }, 300);
         }
       )
@@ -196,13 +234,30 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const retryProfile = useCallback(() => {
     inflightRef.current = null;
     lastFetchedSidRef.current = null;
+    retryAttemptRef.current = 0;
     setProfileError(null);
     if (!sessionUserId) return;
     setProfileLoading(true);
-    fetchUserWithTimeout(inflightRef)
-      .then(u => { setUser(u); lastFetchedSidRef.current = sessionUserId; })
-      .catch(e => setProfileError((e as Error).message || "Profile load nahi hua"))
-      .finally(() => setProfileLoading(false));
+
+    const attemptRetry = async () => {
+      try {
+        const u = await fetchUserWithTimeout(inflightRef);
+        setUser(u);
+        lastFetchedSidRef.current = sessionUserId;
+        setProfileLoading(false);
+      } catch (e) {
+        if (retryAttemptRef.current < PROFILE_RETRY_ATTEMPTS) {
+          retryAttemptRef.current++;
+          const delay = PROFILE_RETRY_DELAY_MS * Math.pow(2, retryAttemptRef.current - 1);
+          setTimeout(attemptRetry, delay);
+        } else {
+          setProfileError((e as Error).message || "Profile load nahi hua");
+          setProfileLoading(false);
+        }
+      }
+    };
+
+    attemptRetry();
   }, [sessionUserId]);
 
   const signIn = useCallback(async (email: string, password: string) => {
@@ -235,6 +290,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setProfileLoading(false);
       inflightRef.current = null;
       lastFetchedSidRef.current = null;
+      retryAttemptRef.current = 0;
     }
   }, []);
 
